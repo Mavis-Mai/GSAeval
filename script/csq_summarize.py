@@ -1,5 +1,8 @@
 import sys
 import os
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from csq_inputs import add_version
 import pandas as pd
 import matplotlib.pyplot as plt
 import seaborn as sns
@@ -33,6 +36,8 @@ def plot_pie(df,output,format,lib):
     colors = ['#EF888A','#b8b8b8','#45465e'] 
     plot_data = pd.DataFrame(full_data)
 
+    if not plot_data["count"].sum():
+        return
     # 绘制饼图
     plt.figure(figsize=(9, 6))
     wedges, texts, autotexts = plt.pie(
@@ -68,6 +73,7 @@ def plot_pie(df,output,format,lib):
     outputfile2=f'{output}_pie.png'
     plt.savefig(outputfile)
     plt.savefig(outputfile2)
+    plt.close()
 
 
 def main(args_list=None):
@@ -83,21 +89,21 @@ def main(args_list=None):
     parser.add_argument('-o', '--output', default='output', 
                        help='output file prefiex (default: output)')
 
-    #args = parser.parse_args()
+    add_version(parser)
     args = parser.parse_args(args_list) if args_list else parser.parse_args()
     database_name=args.library
     if not os.path.isfile(args.CSQ_file) or os.path.getsize(args.CSQ_file) == 0:
         sys.exit(f"No CSQ records in {args.CSQ_file}; nothing to summarize "
                  f"(all genes single-exon or no homologous pair matched?).")
-    df_=pd.read_csv(args.CSQ_file, sep="\t",header=0,index_col=False)
-    df_=df_.fillna(0)
+    df_=pd.read_csv(args.CSQ_file, dtype={"BUSCO":str,"GeneA":str,"GeneB":str},keep_default_na=False, sep="\t",header=0,index_col=False)
+    df_["CSQ"] = pd.to_numeric(df_["CSQ"], errors="raise")
     result = df_.loc[
         df_.groupby(["BUSCO", "GeneA"])["CSQ"].idxmax()
     ].reset_index(drop=True)
 
-    df_thresthold=pd.read_csv(args.threshold_table, sep="\t",header=0,index_col=False) 
+    df_thresthold = pd.read_csv(args.threshold_table, dtype={"busco": str}, sep="\t")
 
-    labellsit,q_value=[],[]
+    labellsit, family_labels, thresholds = [], [], []
 
     for i in range(len(result)):
         busco_id = result.iloc[i]["BUSCO"]
@@ -119,8 +125,14 @@ def main(args_list=None):
         else:
             label= 'Moderate'   
         labellsit.append(label)
+        cutoff = args.csq_threshold if pd.isna(thresthold) else float(thresthold)
+        thresholds.append(cutoff)
+        family_labels.append("Good" if CSQ_tmp >= cutoff else "Poor" if CSQ_tmp < 0.6 else "Moderate")
 
     result["label"]=labellsit
+    if args.algorithm_version == "2.0":
+        result["Family_threshold"] = thresholds
+        result["Family_label"] = family_labels
 
     # 保存结果
     result.to_csv(f'{args.output}_label_CSQ.txt', sep="\t", index=False)
@@ -135,21 +147,13 @@ def main(args_list=None):
     df_counts = result_busco["label"].value_counts().rename('count').reset_index()
     df_counts.columns = ['label', 'count']
     filename=f'{args.output}.CSQ_stat.txt'
+    df_counts["frequency(%)"] = (df_counts["count"]/max(df_counts["count"].sum(),1)*100).round(2)
     if args.miss:
-        missdf=pd.read_csv(args.miss,names=["buscoid"])
-        misslist=list(missdf["buscoid"])
-        df_counts["frequency(%)"]=round(df_counts["count"]/df_counts["count"].sum()*100,2)
-        df_counts.loc[len(df_counts)] = ['Missing', len(misslist),None]
-        df_counts.to_csv(filename,sep="\t",index=False)
-        print(df_counts)
-        plot_pie(df_counts, args.output+"_busco",args.fig_format,database_name)
-    else:        
-        df_counts["frequency(%)"]=round(df_counts["count"]/df_counts["count"].sum()*100,2)
-        df_counts.to_csv(filename,sep="\t",index=False)
-        print(df_counts)
-
-        #plot_frequency_distribution(freq_dist_busco, args.output+"_busco")
-        plot_pie(df_counts, args.output+"_busco",args.fig_format,database_name)
+        with open(args.miss) as stream:
+            missing = sum(bool(line.strip()) for line in stream)
+        df_counts.loc[len(df_counts)] = ["Missing", missing, np.nan]
+    df_counts.to_csv(filename, sep="\t", index=False)
+    plot_pie(df_counts, args.output+"_busco", args.fig_format, database_name)
 
     with open(filename,'a+') as f:
         f.write(f"The database used in CSQ mode:{database_name}\n")
@@ -158,4 +162,3 @@ def main(args_list=None):
 
 if __name__ == '__main__':
     main()
-

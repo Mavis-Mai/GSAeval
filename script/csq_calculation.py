@@ -1,157 +1,97 @@
-import sys
-import numpy as np
-from pathlib import Path
-from Bio.Align import PairwiseAligner
-from Bio.Seq import translate
-from Bio.pairwise2 import format_alignment
-sys.path.insert(0, str(Path(__file__).parent))
-try:
-    from dtw_match import find_unique_top_matches,len_matrix,phase_matrix
-except ImportError as e:
-    #print(f"Error: 必需的模块 overlap_resolver 未找到。请确保它在脚本所在目录的父目录中。")
-    print(f"Error text: {e}")
-    sys.exit(1)
+"""CSQ component scores. Experimental diagnostics never change fitted weights."""
+if __package__:
+    from .csq_inputs import DEFAULT_VERSION, VERSIONS
+    from .dtw_match import find_unique_top_matches, len_matrix, phase_matrix
+    from .csq_sites import METRICS, site_scores
+else:
+    from csq_inputs import DEFAULT_VERSION, VERSIONS
+    from dtw_match import find_unique_top_matches, len_matrix, phase_matrix
+    from csq_sites import METRICS, site_scores
 
-##增加动态匹配的机制
-def getMath_results(cds_a,cds_b):
-    cds_a_,cds_b_=cds_a["cds"],cds_b["cds"]
-    seq_a,seq_b=cds_a["seq"],cds_b["seq"]
-    ## pahse_result
-    results,seqlist=[],[]
-    
-    phase1=[key[0] for key in cds_a_]
-    phase2=[key[0] for key in cds_b_]
-    cost_matrix=phase_matrix(phase1,phase2)
-    optimal_paths_1 = find_unique_top_matches(cost_matrix)
-    
-    for group in optimal_paths_1:
-        pahse_result,seq_result=[],[]
-        for pairs in group:
-            #optimal_paths格式如下
-            #([(0, 0), (1, 1), (2, 2), (3, 3), (4, 4), (5, 5), (6, 6)], 3.8175711346821175)
-            idx_a, idx_b = pairs 
-            pahse_result.append((cds_a_[idx_a],cds_b_[idx_b]))
-            seq_result.append((seq_a[idx_a],seq_b[idx_b]))
-            
-        results.append(pahse_result)
-        seqlist.append(seq_result)
+COMPONENTS = ["Coding-exon_number_score", "Phase_match_score", "Coding-exon_length_score",
+              "Intron_site_score", "Total_length_score"]
+WEIGHTS = {"plant": (0.238912, 0.202859, 0.183402, 0.214510, 0.160316),
+           "animal": (0.046990, 0.317778, 0.331030, 0.146535, 0.157667)}
+BASE = ["cdsA_number", "cdsB_number", *COMPONENTS, "CSQ"]
 
-    ##cds_result
-    length1=[key[1] for key in cds_a_]
-    length2=[key[1] for key in cds_b_]
-    cost_matrix=len_matrix(length1,length2)
 
-    optimal_paths_2 = find_unique_top_matches(cost_matrix)
+def score_columns(version):
+    columns = list(BASE)
+    if version in ("1.2", "2.0"):
+        columns.extend(["Legacy_CSQ", "Legacy_Intron_site_score"])
+    if version == "2.0":
+        columns.extend(METRICS)
+    return columns
 
-    for group in optimal_paths_2:
-        len_result,seq_result=[],[]
-        for pairs in group:
-            idx_a, idx_b = pairs 
-            len_result.append((cds_a_[idx_a],cds_b_[idx_b]))
-            seq_result.append((seq_a[idx_a],seq_b[idx_b]))
-        results.append(len_result)
-        seqlist.append(seq_result)
-    
-    return results,seqlist
 
-           
+def _diff(a, b):
+    return abs(a-b) / max((a+b)/2, 1)
 
-def calc_csq_(cds_a,cds_b,results,seqlist,type):
-    weightdict={
-        'plant':{"cns":0.238912,
-        "iss":0.214510,
-        "pms":0.202859,
-        "cls":0.183402,
-        "tls":0.160316  
-        },
-        'animal':{"cns":0.046990,
-        "iss":0.146535,
-        "pms":0.317778,
-        "cls":0.331030,
-        "tls":0.157667  
-        }
-    }
 
-    cds_a_,cds_b_=cds_a["cds"],cds_b["cds"]
-    len_a,len_b=cds_a["cds_len"],cds_b["cds_len"]
-    #seq_a,seq_b=cds_a["seq"],cds_b["seq"]
-    #默认introna>intronb
-    total_csq=[]
-    total_info=[]
-    total_AED=[]
+def _paths(a, b, k, legacy):
+    seen = set()
+    for index, make in enumerate((phase_matrix, len_matrix)):
+        kwargs = {"legacy": legacy} if index else {}
+        cost = make([x[index] for x in a], [x[index] for x in b], **kwargs)
+        for path in find_unique_top_matches(cost, top_k=k):
+            if path and tuple(path) not in seen:
+                seen.add(tuple(path))
+                yield path
 
-    #遍历每一个reasult
-    for index_ in range(len(results)):
-        group=results[index_]
-        if group !=[]:
-            seq_group=seqlist[index_]
-            length_bias=1-abs(len_a-len_b)/max((len_a+len_b)/2,1) 
-            if length_bias<0:
-                length_bias=0
 
-            matched_pairs = []
-            for pair in group:
-                pa, la, donor_a, acceptor_a = pair[0]   
-                pb, lb, donor_b, acceptor_b= pair[1]   
-                matched_pairs.append(( la, lb, pa, pb, donor_a, donor_b, acceptor_a, acceptor_b))
-
-            # print(len(matched_pairs))
-            # 1. CDS_count 不一定大于0，为了避免负分出现，分拆原来的指标
-            IA, IB = len(cds_a_), len(cds_b_)
-            mathLen=len(group)
-            count_match = 1 - abs(IA - IB) / max((IA+IB)/2, 1) 
-            if count_match < 0:
-                count_match= 0
-
-            # 2. PhaseMatch 
-            phase_match=[1 if pa == pb else 0 for _, _, pa,pb, _, _ , _, _,in matched_pairs]
-            #考虑上罚分：  
-            phase_match = 1- (max(IA,IB)-sum(phase_match))/(max(IA,IB)) if phase_match else 0
-            
-            # 3. LenSim
-            len_diffs = []
-            for la, lb, _, _,  _, _, _, _,in matched_pairs:
-                la, lb = max(0, int(la)), max(0, int(lb))  # 强制非负整数
-                if la + lb + 1 == 0:  # 防御性编程
+def _components(a, b, path, real_sites):
+    size = max(len(a), len(b))
+    phases = matches = 0
+    diffs = []
+    for i, j in path:
+        x, y = a[i], b[j]
+        phases += x[0] == y[0]
+        diffs.append(_diff(x[1], y[1]))
+        for col in (2, 3):
+            if real_sites:
+                if (col == 2 and min(i, j) == 0) or (
+                        col == 3 and (i == len(a)-1 or j == len(b)-1)):
                     continue
-                norm_diff = abs(la - lb) / max((la + lb)/2, 1) 
-                len_diffs.append(norm_diff)  # 强制 ≤1
-                
-            #还是考虑上罚分吧：  
-            len_diffs=len_diffs+(max(IA,IB)-mathLen)*[1]
-            len_sim = 1 - (sum(len_diffs)/len(len_diffs)) if len_diffs else 0
-            len_sim = max(0.0, min(1.0, len_sim))  # 最终钳制到[0,1]
-    
-            # 4. intron_site
-            donor_score=[1 if da == db else 0 for _, _, _, _, da, db, _,_ in matched_pairs]
-            acceptor_socre=[1 if aa == ab else 0 for _, _, _, _,  _,_, aa, ab in matched_pairs]
-            #还是考虑上罚分吧：  
-            intronSite_match=1- (2*max(IA,IB)-(sum(donor_score)+sum(acceptor_socre)))/(2*max(IA,IB))
-
-            # 计算CSQ
-            
-            csq = weightdict[type]['cns']*count_match + weightdict[type]['pms']*phase_match + weightdict[type]['cls']*len_sim + weightdict[type]['iss']*intronSite_match + weightdict[type]['tls']*length_bias 
-
-            total_csq.append(csq)
-            total_info.append([IA, IB ,count_match,  phase_match,len_sim, intronSite_match,length_bias]) #要再考虑一下权重问题
-    return total_csq,total_info
-
-def calc_csq(cdss_a, cdss_b,type):
-    """计算两个基因之间的qSCS分数"""
-    results,seqlist=getMath_results(cdss_a,cdss_b)
-    total_csq,total_info=calc_csq_(cdss_a,cdss_b,results,seqlist,type)
-    csq_max=max(total_csq)
-    IA, IB ,count_match,phase_match,len_sim,intronSite_match,length_bias =total_info[total_csq.index(csq_max)]
-    return {
-            'cdsA_number':IA,
-            'cdsB_number':IB,
-            'Coding-exon_number_score': round(count_match, 3),
-            'Phase_match_score': round(phase_match, 3),
-            'Coding-exon_length_score': round(len_sim, 3),
-            'Intron_site_score':round(intronSite_match, 3),
-            'Total_length_score':round(length_bias,3),
-            'CSQ': round(csq_max, 3)
-        }
+                if len(x[col]) != 2 or set(x[col]) - set("ACGT"):
+                    continue
+            matches += x[col] == y[col]
+    # Keep the original order of floating point operations for legacy rounding.
+    pms = 1 - (size-phases)/size
+    cls = max(0., 1 - sum(diffs + [1]*(size-len(path)))/size)
+    sites = 2*(size-int(real_sites))
+    iss = 1 - (sites-matches)/sites if sites else 0.
+    return pms, cls, iss
 
 
-    
+def _score(first, second, weight_type, version):
+    a, b = first["cds"], second["cds"]
+    if not a or not b:
+        raise ValueError("CSQ requires nonempty CDS records")
+    if version != "legacy" and a > b:
+        a, b = b, a
+    real_sites = version in ("1.2", "2.0")
+    cns = max(0., 1-_diff(len(a), len(b)))
+    tls = max(0., 1-_diff(first["cds_len"], second["cds_len"]))
+    best = -1
+    for path in _paths(a, b, 3 if real_sites else 1, version == "legacy"):
+        values = (cns, *_components(a, b, path, real_sites), tls)
+        total = sum(x*w for x, w in zip(values, WEIGHTS[weight_type]))
+        if total > best:
+            best, components = total, values
+    if best < 0:
+        raise ValueError("No valid CDS match")
+    return dict(zip(BASE, [len(first["cds"]), len(second["cds"]),
+                           *[round(float(x), 3) for x in (*components, best)]]))
+
+
+def calc_csq(cdss_a, cdss_b, type, version=DEFAULT_VERSION, sites=None):
+    if version not in VERSIONS:
+        raise ValueError(f"Unknown algorithm version {version}")
+    result = _score(cdss_a, cdss_b, type, version)
+    if version in ("1.2", "2.0"):
+        baseline = _score(cdss_a, cdss_b, type, "legacy")
+        for col in ("CSQ", "Intron_site_score"):
+            result["Legacy_"+col] = baseline[col]
+    if version == "2.0":
+        result.update(site_scores(cdss_a, cdss_b, sites))
+    return result

@@ -1,11 +1,8 @@
 import sys
 from pathlib import Path
-import importlib.util
 import argparse
 import os 
-import subprocess
 import pandas as pd
-import shutil
 import glob
 from collections import defaultdict
 import itertools
@@ -13,18 +10,14 @@ import math
 from concurrent.futures import ProcessPoolExecutor, as_completed
 
 sys.path.insert(0, str(Path(__file__).parent))
-try:
-    from build_junction_lib_v5 import *
-    from csq_oneStep import *
-    from loaddata import *
-    from csq_calculation import *
-    from csq2sp_oneStep import csq_calculation2db,read_table
-    from CSQ_statv4_forBUSCO import *
-    from runThresholdv2 import *
-except ImportError as e:
-    print(f"Error: Required module overlap_resolver was not found. Ensure it is in the parent directory of the script directory.")
-    print(f"Error details: {e}")
-    sys.exit(1)
+import matplotlib.pyplot as plt
+from csq_oneStep import build_junciton_lib
+from csq_inputs import add_version, DEFAULT_VERSION
+from csq_homology import read_table
+from csq_pairs import csq_calculation2db
+from loaddata import load_junction_data
+from CSQ_statv4_forBUSCO import process_gene_data
+from runThresholdv2 import plot_boxplot_and_get_threshold
 
 ## 1. 文件目录结构：
 #|____busco
@@ -67,15 +60,16 @@ def build_lib_Sps(genome_dir,args):
         print(annot_path)
         output_lib=os.path.join(species_dir,species_name)
         output_lib_file=output_lib+"_lib.tsv"
-        if not os.path.exists(output_lib_file):
-            outputfile=build_junciton_lib(genome_path,annot_path,"CDS",output_lib,args)
+        build_junciton_lib(genome_path,annot_path,"CDS",output_lib,args)
         
         liblist.append(output_lib_file)
     return liblist
 
 ## 2 提取保守busco的id和信息
 def find_conserved_busco_ids(busco_tsv_dir, output_file):
-    file_list=[d for d in glob.glob(os.path.join(busco_tsv_dir, "*.tsv"))]
+    file_list = sorted(glob.glob(os.path.join(busco_tsv_dir, "*.tsv")))
+    if not file_list:
+        raise ValueError("No BUSCO tables found")
     # 1. 确定保守数量阈值
     num_files = len(file_list)
     
@@ -125,23 +119,23 @@ def find_conserved_busco_ids(busco_tsv_dir, output_file):
 
     output=os.path.join(busco_tsv_dir,f"{output_file}.txt")
     with open(output, 'w') as o:
-        for buscoid in conserved_buscos:
-            for file_path in file_list:          
-                with open(file_path, 'r') as f:
-                    for line in f:
-                        parts = line.strip().split('\t')
-                        if  buscoid== parts[0]:
-                            o.write(line)
+        wanted = set(conserved_buscos)
+        for file_path in file_list:
+            with open(file_path) as handle:
+                for line in handle:
+                    parts = line.rstrip("\n").split("\t")
+                    if len(parts) >= 3 and parts[0] in wanted and parts[1].lower() in ("complete", "duplicated"):
+                        o.write("\t".join([parts[0], parts[2], Path(file_path).stem])+"\n")
 
-    return conserved_buscos ,f'{output_file}.id', f'{output_file}.txt'
+    return sorted(conserved_buscos) ,f'{output_file}.id', f'{output_file}.txt'
 
 ## 3 基因对信息计算
 def interCombination(input_file, output_prefix):
     # 1. 读取基因ID并去重（直接使用Pandas Series）
     print(input_file)
     output_filename = f"{output_prefix}.txt"
-    gene_ids = pd.read_csv(input_file, header=None, names=["id"])["id"].drop_duplicates()
-    gene_ids = list(gene_ids)
+    gene_ids = pd.read_csv(input_file, header=None, sep="\t", names=["id"], dtype=str, keep_default_na=False)["id"].drop_duplicates()
+    gene_ids = sorted(gene_ids)
 
     # 2. 生成组合迭代器（避免内存中的列表过大）
     pairs = itertools.combinations(gene_ids, 2)
@@ -157,48 +151,45 @@ def interCombination(input_file, output_prefix):
     num_pairs = num_genes * (num_genes - 1) // 2
 
 ## 4 提取合适的保守基因
-def merge_gene_data(*dicts):
-    merged = {}
-    for d in dicts:  # 遍历所有输入的字典
-        for busco_id, genes in d.items():
-            if busco_id not in merged:
-                merged[busco_id] = {}
-            merged[busco_id].update(genes)  # 合并 gene_id 层级（相同 gene_id 会被覆盖）
-    return merged
+def resolve_busco_records(liblist, assignments):
+    """Resolve shared transcript IDs with the species name of the BUSCO table."""
+    by_id, merged = defaultdict(list), {}
+    for lib in liblist:
+        species = Path(lib).parent.name
+        for gene, record in load_junction_data(lib).items():
+            key = f"{species}::{gene}"
+            merged[key] = record
+            by_id[gene].append((species, key))
 
-##6 整理所有文件。
-def create_combined_summary(buscodir,output='conservative_BUSCO_summary.tsv'):
-    with open(output, 'w+') as outfile:
-        for root, _, files in os.walk(buscodir):
-            for file in files:
-                if file.endswith('_overall_summary.tsv'):
-                    filepath = os.path.join(root, file)
-                    print(f'reading {filepath}')
-                    with open(filepath, 'r') as infile:
-                        for line in infile:
-                            if "BUSCO_id" not in line:
-                                outfile.write(line)
+    def lookup(gene, table):
+        matches = by_id.get(gene, [])
+        named = [key for species, key in matches if species == table]
+        if named:
+            return named[0]
+        if len(matches) > 1:
+            raise ValueError(f"Ambiguous transcript {gene} in {table}.tsv. Match table stems to genome directories.")
+        return matches[0][1] if matches else None
 
-def filter_busco_ids(input='conservative_BUSCO_summary.tsv',output='filter_busco.id',
-                    min_exon_num = 5,min_genepairs = 10,min_score = 0.9):
-    filtered_ids = []
-    
-    with open(input, 'r') as f:
-        for line in f:
-            parts = line.strip().split('\t')
-            try:
-                if (float(parts[2]) >= min_exon_num and 
-                    float(parts[1]) > min_genepairs and 
-                    float(parts[11]) > min_score):
-                    # Extract ID from path (3rd component when split by '/')
-                    busco_id = parts[0].split('/')[2]
-                    filtered_ids.append(busco_id)
-            except (IndexError, ValueError):
-                continue  # Skip malformed lines
-    
-    with open(output, 'w') as f:
-        for busco_id in filtered_ids:
-            f.write(f"{busco_id}\n")
+    assignments = assignments.copy()
+    assignments["geneid"] = [lookup(gene, table) for gene, table in zip(assignments.geneid, assignments.table)]
+    return merged, assignments.dropna(subset=["geneid"]).drop_duplicates(["busco", "geneid"])
+
+
+def create_combined_summary(buscodir, output="conservative_BUSCO_summary.tsv", families=None):
+    files = sorted(Path(buscodir).glob("*/*_overall_summary.tsv")) if families is None else [
+        Path(buscodir)/f/f"{f}_overall_summary.tsv" for f in sorted(families)]
+    tables = [pd.read_csv(path, sep="\t", dtype={"BUSCO_id": str}) for path in files]
+    if not tables:
+        raise ValueError("No BUSCO families with scored pairs")
+    pd.concat(tables, ignore_index=True).to_csv(output, sep="\t", index=False)
+
+
+def filter_busco_ids(input="conservative_BUSCO_summary.tsv", output="filter_busco.id",
+                     min_exon_num=5, min_genepairs=10, min_score=0.9):
+    table = pd.read_csv(input, sep="\t", dtype={"BUSCO_id": str}, keep_default_na=False)
+    keep = ((table.Mean_CDS_count >= min_exon_num) & (table.Pair_count >= min_genepairs)
+            & (table.CSQ > min_score))
+    table.loc[keep, "BUSCO_id"].to_csv(output, header=False, index=False)
 
 
 def process_threshold_files(buscodir,buscofile="filter_busco.id",output='filter_busco_threshold.txt'):
@@ -229,7 +220,7 @@ def final_processing(output='output',input='filter_busco_threshold.txt', min_csq
             parts = line.strip().split('\t')
             try:
                 if (float(parts[3]) > min_csq and 
-                    float(parts[1]) > min_length):
+                    float(parts[1]) >= min_length):
                     filtered_lines.append(line)
             except (IndexError, ValueError):
                 continue
@@ -241,7 +232,7 @@ def final_processing(output='output',input='filter_busco_threshold.txt', min_csq
     
     print(f"Processing complete. Final file contains {len(filtered_lines)} records.")
 
-def process_single_busco(busco, cbdf, merged_data, weight_type="plant"):
+def process_single_busco(busco, cbdf, merged_data, weight_type="plant", version=DEFAULT_VERSION):
     """
     独立的工作函数：处理单个 busco 的完整逻辑
     """
@@ -249,6 +240,8 @@ def process_single_busco(busco, cbdf, merged_data, weight_type="plant"):
     os.makedirs(buscodir, exist_ok=True)
     
     tmpdf = cbdf.loc[cbdf["busco"] == busco]
+    if len(tmpdf) < 2:
+        return None
     buscogene = tmpdf["geneid"]
     buscogene_file = os.path.join(buscodir, f'{busco}_gene.id')
     
@@ -261,11 +254,9 @@ def process_single_busco(busco, cbdf, merged_data, weight_type="plant"):
     interCombination(buscogene_file, pair_file)
     genelist = read_table(pair_file + ".txt")
     output_path = os.path.join(buscodir, f"{busco}")
-    if os.path.exists(f"{output_path}.csq.tsv") and  os.path.exists(f"{output_path}_threshold.txt") and os.path.exists(f"{output_path}_gene_stat.tsv"):
-        pass
-    else:
+    if not genelist.empty:
         try:
-            qCSStsvfile = csq_calculation2db(merged_data, merged_data, genelist, output_path, weight_type)
+            qCSStsvfile = csq_calculation2db(merged_data, merged_data, genelist, output_path, weight_type, version)
             
             # 计算阈值 (修复了原代码的 & 符号 Bug)
             genenum = len(tmpdf["geneid"])
@@ -299,8 +290,9 @@ def process_single_busco(busco, cbdf, merged_data, weight_type="plant"):
 
             df = pd.read_csv(qCSStsvfile, header=0, sep="\t")
             threshold, csq = plot_boxplot_and_get_threshold(df, busco, buscodir, column_name='CSQ')
+            plt.close()
             csq_str = [str(i) for i in csq]
-            exon_m = round(np.array(df["cdsA_number"]).mean(), 3)
+            exon_m = round(df[["cdsA_number", "cdsB_number"]].to_numpy().mean(), 3)
             csq_num = str(len(df["cdsB_number"]))
 
             outputfile = os.path.join(buscodir, f"{busco}_threshold.txt")
@@ -325,29 +317,27 @@ def main(args_list=None):
     parser.add_argument('-w', '--weight_type', default='plant', choices=['plant', 'animal'],
                 help='Weight coefficients used when building the database')
 
-    args = parser.parse_args(args_list) if args_list else parser.parse_args()
+    add_version(parser)
+    args = parser.parse_args(args_list)
     #建库
     liblist=build_lib_Sps(args.genome_dir,args)
     conserved_buscos,cb_id,cb_file=find_conserved_busco_ids(args.busco_tsv_dir,"conserved_buscos")
-    merged_data={}
-    for lib in liblist:
-        df=load_junction_data(lib)
-        merged_data = merge_gene_data(merged_data, df)
-
-    #创建文件：
-    os.makedirs("Dataset",exist_ok=True)
-
-    cbdf=pd.read_csv(os.path.join(args.busco_tsv_dir, cb_file),sep="\t",
-                    names=["busco","status","geneid","score","length","OrthoDB","utr","desc."])
+    os.makedirs("Dataset", exist_ok=True)
+    cbdf = pd.read_csv(Path(args.busco_tsv_dir)/cb_file, sep="\t", names=["busco", "geneid", "table"],
+                       dtype=str, keep_default_na=False)
+    merged_data, cbdf = resolve_busco_records(liblist, cbdf)
     conserved_buscos_ref=[]
     cores_to_use = args.cpu
     print(f"Starting parallel processing with {cores_to_use} cores...")
     with ProcessPoolExecutor(max_workers=cores_to_use) as executor:
         # 提交所有任务到进程池
-        futures = [
-            executor.submit(process_single_busco, busco, cbdf, merged_data, args.weight_type)
-            for busco in conserved_buscos
-        ]
+        futures = []
+        for busco, members in cbdf.groupby("busco"):
+            if Path(busco).name != busco or busco in (".", ".."):
+                raise ValueError(f"Invalid BUSCO ID {busco}")
+            subset = {gene: merged_data[gene] for gene in members.geneid}
+            futures.append(executor.submit(process_single_busco, busco, members, subset,
+                                           args.weight_type, args.algorithm_version))
         
         # 获取结果 (as_completed 会在任务完成时立刻返回，不用等待按顺序结束)
         for future in as_completed(futures):
@@ -365,7 +355,7 @@ def main(args_list=None):
     else:
         min_length=math.comb(int(len(liblist)*0.8),2)
     
-    create_combined_summary("Dataset",output='conservative_BUSCO_summary.tsv')
+    create_combined_summary("Dataset", output='conservative_BUSCO_summary.tsv', families=conserved_buscos_ref)
     filter_busco_ids(input='conservative_BUSCO_summary.tsv',output='filter_busco.id',min_genepairs = min_length)
     process_threshold_files("Dataset",buscofile="filter_busco.id",output='filter_busco_threshold.txt')
     final_processing(output=f'{args.output}_threshold.txt',input='filter_busco_threshold.txt', min_csq=0.8,min_length = min_length)
@@ -373,7 +363,7 @@ def main(args_list=None):
     ##读取所有
     output_file = f'{args.output}_lib.txt'
    # merged_data = pd.DataFrame(merged_data)
-    threshold_df=pd.read_csv(f"{args.output}_threshold.txt",sep="\t",header=0)
+    threshold_df=pd.read_csv(f"{args.output}_threshold.txt", sep="\t", header=0, dtype={"busco":str})
 
     f=open(output_file,"w+")
     for busco in threshold_df["busco"]:
@@ -392,13 +382,13 @@ def main(args_list=None):
                 cds_result = "|".join(formatted_data)
                 seq_result = "|".join(tmpinfo["seq"])
                 f.write(f'{busco}\t{gene}\t{tmpinfo["cds_count"]}\t{tmpinfo["cds_len"]}\t{cds_result}\t{seq_result}\n')
-        except:
-            print(f"⚠️ Unable to read or process {gene_stat_file}")
+        except (KeyError, OSError) as exc:
+            raise RuntimeError(f"Failed to load {gene_stat_file}") from exc
     f.close()
             
 
     ##删除文件
-    files_to_remove = ["filter_busco_threshold.txt", "filter_busco.id","gene_withoutIntron.txt"]
+    files_to_remove = ["filter_busco_threshold.txt", "filter_busco.id"]
     for file_path in files_to_remove:
         try:
             os.remove(file_path)  # 删除文件
@@ -410,4 +400,3 @@ def main(args_list=None):
 
 if __name__ == "__main__":
     main()
-

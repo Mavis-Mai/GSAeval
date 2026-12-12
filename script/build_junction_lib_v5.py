@@ -1,8 +1,12 @@
 import sys
 import gzip
+import tempfile
 import argparse
 from collections import defaultdict
 import numpy as np
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parent))
+from csq_inputs import add_version, build_library, reverse_complement, metadata_path
 
 def print_debug(msg, args):
     """调试信息打印"""
@@ -149,7 +153,7 @@ def calculate_entry(exon, chrom_seq, isFirst, isEnd, strand):
             right = reverse_complement(chrom_seq[exon_start-3:exon_start-1].upper()) if exon_start >= 3 else None
     return f"({phase if phase is not None else 'None'},{exon_len},{left if left else '.'},{right if right else '.'})"
 
-def reverse_complement(seq):
+def legacy_reverse_complement(seq):
     """获取反向互补序列"""
     comp = {'A': 'T', 'T': 'A', 'C': 'G', 'G': 'C', 'N': 'N'}
     return ''.join([comp.get(base, base) for base in reversed(seq)])
@@ -169,6 +173,8 @@ def load_genome(genome_file):
                 if current_chr and seq:
                     genome[current_chr] = ''.join(seq)
                 current_chr = line[1:].split()[0]
+                if current_chr in genome:
+                    raise ValueError(f'Duplicate FASTA sequence: {current_chr}')
                 seq = []
             else:
                 seq.append(line)
@@ -188,7 +194,7 @@ def process_transcript_exons(exons, strand):
         sorted_exons = sorted_exons[::-1]
     return sorted_exons
 
-def process_transcript(transcripts,merged_exons,genome):
+def process_transcript(transcripts,merged_exons,genome,legacy=False):
     # 处理每个transcript
     print("Processing transcripts...", file=sys.stderr)
     results = {}
@@ -225,7 +231,8 @@ def process_transcript(transcripts,merged_exons,genome):
                     print(f"Skipping exon due to error: {str(e)}", file=sys.stderr)
                     continue
             if strand=="-":
-                cds_list=[reverse_complement(seq) for seq in cds_list]
+                complement = legacy_reverse_complement if legacy else reverse_complement
+                cds_list = [complement(seq) for seq in cds_list]
 
             tr_cds=np.array(cds_length).sum()
             results[tr_id] = f"{tr_id}\t{exon_count}\t{tr_cds}\t{'|'.join(entries)}\t{'|'.join(cds_list)}"
@@ -253,7 +260,11 @@ def main(args_list=None):
     parser.add_argument('-d', '--type', default="CDS", help='mode:CDS or exon.')
     parser.add_argument('--debug', action='store_true', help='Enable debug mode')
 
-    args = parser.parse_args(args_list) if args_list else parser.parse_args()
+    add_version(parser)
+    args = parser.parse_args(args_list)
+    if args.algorithm_version != "legacy":
+        build_library(args.fasta, args.gtf, args.type, args.output)
+        return
     print(f"Processing with parameters:", file=sys.stderr)
     print(f"  Genome FASTA: {args.fasta}", file=sys.stderr)
     print(f"  GTF file: {args.gtf}", file=sys.stderr)
@@ -261,11 +272,12 @@ def main(args_list=None):
     
     # 解析GTF文件
     print("Parsing GTF file...", file=sys.stderr)
-    outputgtf=f"{args.gtf}.gtf"
-    gff3_to_gtf(args.gtf,outputgtf)
-    transcripts, exons, cdses = parse_gtf(outputgtf, args)
-    #print(cdses)    
-    
+    metadata_path(args.output).unlink(missing_ok=True)
+    with tempfile.TemporaryDirectory(prefix="csq_build_") as tmp:
+        outputgtf = str(Path(tmp)/"converted.gtf")
+        gff3_to_gtf(args.gtf, outputgtf)
+        transcripts, exons, cdses = parse_gtf(outputgtf, args)
+
     if not transcripts:
         print("Error: No transcripts found in GTF file!", file=sys.stderr)
         sys.exit(1)
@@ -282,7 +294,7 @@ def main(args_list=None):
     print(f"Loaded {len(genome)} chromosomes", file=sys.stderr)
     
     # 写输出文件
-    results=process_transcript(transcripts,merged_exons,genome)
+    results=process_transcript(transcripts,merged_exons,genome,legacy=True)
     print(f"Writing results to {args.output}...", file=sys.stderr)
     write_tsv(args.output, results)
     
