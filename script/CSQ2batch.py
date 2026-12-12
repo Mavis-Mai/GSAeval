@@ -14,8 +14,8 @@ import pandas as pd
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 
-REQUIRED_MANIFEST_COLUMNS = {"species", "fasta", "gtf"}
-
+from csq_assessment import classify_genes, summarize_gene_loci, audit_models, species_weights
+from csq_inputs import models
 
 @contextmanager
 def working_directory(path):
@@ -34,35 +34,9 @@ def safe_name(value):
     return name
 
 
-def read_manifest(filename,dir_path='.'):
-    dir_path = Path(dir_path).resolve()
-    manifest_path = dir_path / filename if (dir_path / filename).exists() else Path(filename).resolve()
-
-    table = pd.read_csv(manifest_path, sep="\t", dtype=str).fillna("")
-    missing = REQUIRED_MANIFEST_COLUMNS - set(table.columns)
-    if missing:
-        raise ValueError("Manifest is missing columns: " + ", ".join(sorted(missing)))
-    if table.empty:
-        raise ValueError("Manifest contains no comparison species")
-    if table["species"].duplicated().any():
-        duplicates = table.loc[table["species"].duplicated(), "species"].tolist()
-        raise ValueError(f"Duplicate species names: {duplicates}")
-    for column in ("fasta", "gtf", "genepairs"):
-        if column not in table:
-            table[column] = ""
-        # 修改3：优先在dir_path下查找文件，否则保持原行为(使用文件内的源路径)
-        table[column] = table[column].map(
-            lambda x: str((dir_path / x).resolve()) if (x and (dir_path / x).exists()) 
-            else str(Path(x).resolve()) if x else ""
-        )
-    for row in table.itertuples(index=False):
-        for column in ("fasta", "gtf"):
-            value = getattr(row, column)
-            if not Path(value).is_file():
-                raise FileNotFoundError(f"{row.species}: {column} file not found: {value}")
-        if row.genepairs and not Path(row.genepairs).is_file():
-            raise FileNotFoundError(f"{row.species}: genepairs file not found: {row.genepairs}")
-    return table
+def read_manifest(filename, dir_path="."):
+    from CSQ2batchv2 import read_manifest as load
+    return load(filename, dir_path)
 
 
 def validate_target(fasta, gtf):
@@ -74,138 +48,39 @@ def validate_target(fasta, gtf):
     return str(fasta), str(gtf)
 
 
-def parse_gff_attributes(text):
-    """Parse either GFF3 key=value or GTF key "value" attributes."""
-    attributes = {}
-    for field in text.strip().strip(";").split(";"):
-        field = field.strip()
-        if not field:
-            continue
-        if "=" in field:
-            key, value = field.split("=", 1)
-        elif " " in field:
-            key, value = field.split(None, 1)
-            value = value.strip().strip('"')
-        else:
-            continue
-        attributes[key.strip()] = value.strip()
-    return attributes
-
-
 def load_transcript_gene_map(filename):
-    """Return transcript-to-gene relationships from a target GFF3/GTF file."""
-    mapping = {}
-    transcript_types = {"mrna", "transcript"}
-    with open(filename, encoding="utf-8") as handle:
-        for line_number, line in enumerate(handle, 1):
-            if not line.strip() or line.startswith("#"):
-                continue
-            fields = line.rstrip("\n\r").split("\t")
-            if len(fields) != 9:
-                print(
-                    f"[warning] Skip malformed GFF/GTF line {line_number}: {filename}",
-                    file=sys.stderr,
-                )
-                continue
-            feature_type = fields[2].lower()
-            attributes = parse_gff_attributes(fields[8])
-            transcript_id = attributes.get("transcript_id")
-            gene_id = attributes.get("gene_id")
-            if feature_type in transcript_types:
-                transcript_id = transcript_id or attributes.get("ID")
-                gene_id = gene_id or attributes.get("Parent")
-            if not transcript_id or not gene_id:
-                continue
-            # Multiple parents are legal GFF3. Preserve all of them rather
-            # than silently assigning the transcript to an arbitrary locus.
-            mapping[transcript_id] = ",".join(
-                dict.fromkeys(part.strip() for part in gene_id.split(",") if part.strip())
-            )
-    return mapping
+    from csq_inputs import annotation
+    return annotation(filename)[1]
 
 
 def load_target_gene_ids(filename):
-    """Return every gene locus declared by a target GFF3/GTF file.
-
-    Gene features are preferred, while transcript parent/gene_id attributes
-    provide a useful fallback for annotation files that omit explicit gene
-    rows.  Input order is retained for reproducible output.
-    """
-    gene_ids = []
-    seen = set()
-    transcript_types = {"mrna", "transcript"}
-    with open(filename, encoding="utf-8") as handle:
-        for line_number, line in enumerate(handle, 1):
-            if not line.strip() or line.startswith("#"):
-                continue
-            fields = line.rstrip("\n\r").split("\t")
-            if len(fields) != 9:
-                print(
-                    f"[warning] Skip malformed GFF/GTF line {line_number}: {filename}",
-                    file=sys.stderr,
-                )
-                continue
-            feature_type = fields[2].lower()
-            attributes = parse_gff_attributes(fields[8])
-            candidates = []
-            if feature_type == "gene":
-                candidates = [attributes.get("gene_id") or attributes.get("ID")]
-            elif feature_type in transcript_types:
-                parent = attributes.get("gene_id") or attributes.get("Parent")
-                candidates = parent.split(",") if parent else []
-            for gene_id in candidates:
-                gene_id = str(gene_id or "").strip()
-                if gene_id and gene_id not in seen:
-                    seen.add(gene_id)
-                    gene_ids.append(gene_id)
-    return gene_ids
+    from csq_inputs import annotation
+    return annotation(filename)[0]
 
 
 def run_pairwise(row, args, pair_dir):
-    from csq2sp_oneStep import main as csq2sp_main
-
-    output_prefix = "output"
-    command = [
-        "-f", args.target_fasta, "-g", args.target_gtf,
-        "-F", row.fasta, "-G", row.gtf,
-        "-w", args.weight_type, "-d", args.type,
-        "-t", str(args.threads), "-o", output_prefix,
-        "--no-reciprocal",
-    ]
-    if row.genepairs:
-        command.extend(["-l", row.genepairs])
-    pair_dir.mkdir(parents=True, exist_ok=True)
-    print(f"[CSQ] {args.target_name} vs {row.species}", flush=True)
-    with working_directory(pair_dir):
-        csq2sp_main(command)
-    output = pair_dir / f"{output_prefix}.csq.tsv"
-    if not output.is_file():
-        raise RuntimeError(f"CSQ2sp did not create {output}")
-    return output
+    from CSQ2batchv2 import run_pairwise as run
+    return run(row, args, pair_dir)
 
 
-def load_pair_result(filename, species):
-    data = pd.read_csv(filename, sep="\t")
-    required = {"GeneA", "GeneB", "CSQ"}
-    missing = required - set(data.columns)
-    if missing:
-        raise ValueError(f"{filename} is missing columns: {sorted(missing)}")
-    data["CSQ"] = pd.to_numeric(data["CSQ"], errors="coerce")
-    data = data.dropna(subset=["GeneA", "GeneB", "CSQ"])
-    # One target transcript can have multiple hits; retain the highest-CSQ hit.
-    best = data.sort_values("CSQ", ascending=False).drop_duplicates("GeneA")
-    return best.set_index("GeneA")["CSQ"].rename(species), best.set_index("GeneA")["GeneB"]
-
-
-def load_lib_sequences(filename):
-    sequences = {}
-    with open(filename, encoding="utf-8") as handle:
-        for line_number, line in enumerate(handle, 1):
-            fields = line.rstrip("\n").split("\t")
-            if len(fields) != 5:
-                raise ValueError(f"Malformed library line {line_number}: {filename}")
-            sequences[fields[0]] = "".join(fields[4].split("|"))
-    return sequences
+def load_pair_result(filename, species, version="legacy"):
+    data = pd.read_csv(filename, sep="\t", keep_default_na=False,
+                       dtype={"GeneA": str, "GeneB": str, "Algorithm_version": str},
+                       usecols=lambda c: c in {"GeneA", "GeneB", "CSQ", "Algorithm_version"})
+    if not {"GeneA", "GeneB", "CSQ"}.issubset(data):
+        raise ValueError(f"{filename}: expected GeneA, GeneB and CSQ")
+    if "Algorithm_version" in data:
+        if not data.Algorithm_version.eq(version).all():
+            raise ValueError(f"{filename}: expected version {version}")
+    elif version != "legacy":
+        raise ValueError(f"{filename}: unversioned scores require --algorithm-version legacy")
+    data["CSQ"] = pd.to_numeric(data["CSQ"], errors="raise")
+    if not data.CSQ.between(0, 1).all() or data[["GeneA", "GeneB"]].eq("").any().any():
+        raise ValueError(f"{filename}: invalid CSQ or empty ID")
+    if version == "legacy":
+        data = data.sort_values("CSQ", ascending=False, kind="stable")
+    best = data.drop_duplicates("GeneA").set_index("GeneA")
+    return best.CSQ.rename(species), best.GeneB
 
 
 def protein(sequence):
@@ -264,34 +139,6 @@ def tree_distance(tree, first, second):
         return float(tree.distance(first, second))
     except (ValueError, AttributeError):
         return math.nan
-
-
-def build_trees(genes, manifest, mappings, pair_dirs, target_name, tree_dir):
-    if not genes:
-        return []
-    try:
-        from Bio import Phylo
-    except ImportError as exc:
-        raise RuntimeError("Biopython is required for writing NJ trees") from exc
-    tree_dir.mkdir(parents=True, exist_ok=True)
-    target_lib = load_lib_sequences(pair_dirs[manifest.iloc[0]["species"]] / "query_lib.tsv")
-    species_order = manifest["species"].tolist()
-    trees = []
-    for gene in genes:
-        names = [target_name]
-        sequences = [protein(target_lib.get(gene, ""))]
-        for species in species_order:
-            ref_lib = load_lib_sequences(pair_dirs[species] / "ref_lib.tsv")
-            homolog = mappings[species].get(gene)
-            names.append(species)
-            sequences.append(protein(ref_lib.get(homolog, "")))
-        if any(not sequence for sequence in sequences):
-            print(f"[warning] Skip tree for {gene}: sequence missing", file=sys.stderr)
-            continue
-        tree = make_nj_tree(names, sequences)
-        Phylo.write(tree, tree_dir / f"{safe_name(gene)}.nwk", "newick")
-        trees.append((gene, tree))
-    return trees
 
 
 def consensus_target_distances(trees, target_name, species_order):
@@ -657,11 +504,8 @@ def calculate_assessment_thresholds(summary, consensus, weight_type,nwk_file,tar
         "high_species_score": 0.98,
         "high_species_count": 2,
     }
-    near_species, far_species = relatedness_groups(
-            summary,
-            nwk_file,
-            target_name,
-        )
+    near_species, far_species = (relatedness_groups(summary, nwk_file, target_name)
+                                 if nwk_file is not None else ([], []))
 
     records = [
         {"threshold": "overall_threshold", "method": f"fixed_{weight_type}_policy",
@@ -676,158 +520,6 @@ def calculate_assessment_thresholds(summary, consensus, weight_type,nwk_file,tar
     return thresholds, pd.DataFrame(records), near_species, far_species
 
 
-def classify_genes(
-    summary,
-    consensus,
-    args,
-    thresholds=None,
-    near_species=None,
-    far_species=None,
-    transcript_gene_map=None,
-):
-    """Classify genes and evaluate whether CSQ follows relatedness."""
-    if thresholds is None:
-        raise ValueError(
-            "thresholds must be supplied by "
-            "calculate_assessment_thresholds()"
-        )
-
-    if near_species is None or far_species is None:
-        raise ValueError(
-            "near_species and far_species must be supplied"
-        )
-    overall_threshold = thresholds["overall_threshold"]
-    missing_threshold = thresholds["missing_fraction"]
-    high_species_score = thresholds["high_species_score"]
-    high_species_count = int(thresholds["high_species_count"])
-    rows = []
-
-    for gene in summary.columns:
-        scores = pd.to_numeric(summary[gene], errors="coerce")
-        valid = scores.dropna()
-        missing_fraction = float(scores.isna().mean())
-        gene_q1 = float(valid.quantile(0.25)) if len(valid) else math.nan
-        gene_q2 = float(valid.quantile(0.50)) if len(valid) else math.nan
-        gene_q3 = float(valid.quantile(0.75)) if len(valid) else math.nan
-        high_species = [
-            species for species, value in scores.items()
-            if pd.notna(value) and float(value) >= high_species_score
-        ]
-        near_valid = scores.reindex(near_species).dropna()
-        far_valid = scores.reindex(far_species).dropna()
-
-        # Two independently near-perfect species are decisive even when much
-        # of the batch is missing.  Otherwise, missingness is evaluated before
-        # Q3 so a few remaining high observations cannot rescue a sparse gene.
-        if len(high_species) >= high_species_count:
-            label = "Good"
-        elif missing_fraction >= missing_threshold:
-            label = "NA"
-        elif pd.notna(gene_q3) and gene_q3 > overall_threshold:
-            label = "Good"
-        else:
-            label = "Check"
-
-        phylogenetic_label = (
-            "consistent"
-            if len(near_valid) and len(far_valid)
-            and float(near_valid.mean()) >= float(far_valid.mean())
-            else "discordance"
-        )
-
-        rows.append({
-            "Transcript": gene,
-            "GeneID": (transcript_gene_map or {}).get(gene, "NA"),
-            "CSQ-Q1": gene_q1,
-            "CSQ-Q2": gene_q2,
-            "CSQ-Q3": gene_q3,
-            "Gene_label": label,
-            "Gene_phylogenetic_label": phylogenetic_label,
-        })
-    return pd.DataFrame(rows)
-
-def summarize_gene_loci(assessments, all_gene_ids=None):
-    """Summarize transcript labels at the GeneID level.
-
-    Rules:
-      1. Any transcript is Good -> Good
-      2. All transcripts are Check -> Check
-      3. All transcripts are NA -> NA
-      4. Mixed Check and NA -> NA
-    """
-    required_columns = {"GeneID", "Gene_label", "CSQ-Q3"}
-    missing = required_columns - set(assessments.columns)
-    if missing:
-        raise ValueError(
-            "Cannot summarize gene loci; missing columns: "
-            + ", ".join(sorted(missing))
-        )
-
-    def summarize_labels(values):
-        labels = {
-            "NA" if pd.isna(value) or not str(value).strip()
-            else str(value).strip()
-            for value in values
-        }
-
-        if "Good" in labels:
-            return "Good"
-
-        if labels == {"Check"}:
-            return "Check"
-
-        if labels == {"NA"}:
-            return "NA"
-
-        # Mixed Check and NA.
-        return "NA"
-
-    def highest_q3(values):
-        numeric = pd.to_numeric(values, errors="coerce").dropna()
-        return float(numeric.max()) if len(numeric) else math.nan
-
-    cleaned = assessments.assign(
-        GeneID=assessments["GeneID"]
-        .fillna("NA")
-        .astype(str)
-        .str.strip()
-        .replace("", "NA"),
-        Gene_label=assessments["Gene_label"]
-        .fillna("NA")
-        .astype(str)
-        .str.strip()
-        .replace("", "NA"),
-    )
-
-    locus_assessment = (
-        cleaned
-        .groupby("GeneID", as_index=False, sort=False)
-        .agg(label=("Gene_label", summarize_labels))
-    )
-
-    # Select Q3 from transcripts that support the final locus label, then use
-    # the highest available value.  This preserves the highest Good
-    # transcript and also retains a measurable Q3 for Check/NA loci.
-    grouped_assessments = {
-        gene_id: group for gene_id, group in cleaned.groupby("GeneID", sort=False)
-    }
-    q3_values = []
-    for row in locus_assessment.itertuples(index=False):
-        group = grouped_assessments[row.GeneID]
-        matching = group[group["Gene_label"] == row.label]
-        q3_values.append(highest_q3(matching["CSQ-Q3"]))
-    locus_assessment["CSQ-Q3"] = q3_values
-
-    if all_gene_ids is not None:
-        complete = pd.DataFrame({"GeneID": list(dict.fromkeys(all_gene_ids))})
-        locus_assessment = complete.merge(locus_assessment, on="GeneID", how="left")
-        locus_assessment["label"] = locus_assessment["label"].fillna(
-            "Missing homologous genes"
-        )
-
-    return locus_assessment
-
-
 def plot_locus_outputs(locus_assessment, assessments, threshold, output_dir):
     """Write Gene_label proportions, a pie chart, and a locus Q3 rank plot."""
     try:
@@ -838,26 +530,7 @@ def plot_locus_outputs(locus_assessment, assessments, threshold, output_dir):
         ) from exc
 
     output_dir = Path(output_dir)
-    # Match plotCSQ2batch.py: count each GeneID once and give Good priority
-    # when a locus has multiple transcript assessments.  Keep transcripts
-    # without a GeneID distinct instead of collapsing every NA ID together.
-    gene_rows = assessments.copy()
-    gene_rows["GeneID"] = (
-        gene_rows["GeneID"].fillna("NA").astype(str).str.strip().replace("", "NA")
-    )
-    missing_gene_id = gene_rows["GeneID"].str.upper().eq("NA")
-    gene_rows.loc[missing_gene_id, "GeneID"] = (
-        "unmapped:" + gene_rows.loc[missing_gene_id, "Transcript"].astype(str)
-    )
-
-    def gene_label(values):
-        observed = {
-            "NA" if pd.isna(value) or not str(value).strip() else str(value).strip()
-            for value in values
-        }
-        return next((label for label in ("Good", "Check", "NA") if label in observed), "NA")
-
-    gene_labels = gene_rows.groupby("GeneID", sort=False)["Gene_label"].agg(gene_label)
+    gene_labels = locus_assessment["label"]
     counts = gene_labels.value_counts().reindex(["Good", "Check", "NA"], fill_value=0)
     total = int(counts.sum())
     proportions = pd.DataFrame({
@@ -870,6 +543,8 @@ def plot_locus_outputs(locus_assessment, assessments, threshold, output_dir):
         float_format="%.4f",
     )
 
+    if not total:
+        (output_dir / "gene_locus_proportions.png").unlink(missing_ok=True)
     if total:
         fig, ax = plt.subplots(figsize=(7, 6))
         nonzero = counts[counts > 0]
@@ -922,8 +597,6 @@ def filter_suspected_same_species(summary, fraction_threshold=0.95, perfect_csq=
     if not 0 <= perfect_csq <= 1:
         raise ValueError("duplicate-species-perfect-csq must be between 0 and 1")
     total_genes = len(summary.columns)
-    if total_genes == 0:
-        raise ValueError("CSQ summary contains no target genes")
 
     records, excluded = [], []
     for species in summary.index:
@@ -931,7 +604,7 @@ def filter_suspected_same_species(summary, fraction_threshold=0.95, perfect_csq=
         valid_count = int(scores.notna().sum())
         perfect_count = int((scores >= perfect_csq).sum())
         # Use all target genes as denominator. Missing values are not perfect.
-        perfect_fraction = perfect_count / total_genes
+        perfect_fraction = perfect_count / max(total_genes, 1)
         is_excluded = perfect_fraction >= fraction_threshold
         if is_excluded:
             excluded.append(species)
@@ -939,7 +612,7 @@ def filter_suspected_same_species(summary, fraction_threshold=0.95, perfect_csq=
             "Species": species,
             "Total_target_genes": total_genes,
             "Valid_CSQ_count": valid_count,
-            "Valid_CSQ_fraction": valid_count / total_genes,
+            "Valid_CSQ_fraction": valid_count / max(total_genes, 1),
             "Near_perfect_CSQ_count": perfect_count,
             "Near_perfect_CSQ_fraction": perfect_fraction,
             "Perfect_CSQ_cutoff": perfect_csq,
@@ -1010,22 +683,21 @@ def parser():
     )
     return p
 
-def main(args_list=None):
-    args = parser().parse_args(args_list)
+def run_batch(args, backend):
     args.target_fasta, args.target_gtf = validate_target(args.target_fasta, args.target_gtf)
     args.target_name = safe_name(args.target_name)
     if args.manifest:
-        manifest = read_manifest(args.manifest)
+        manifest = backend.read_manifest(args.manifest)
     else:
         dirpath = Path(__file__).parent.parent
         datasetpath=os.path.join(dirpath,"Genome_lib",args.weight_type)
         manifestfile=os.path.join(datasetpath,"species_manifest.tsv")
-        manifest = read_manifest(manifestfile,datasetpath)
+        manifest = backend.read_manifest(manifestfile,datasetpath)
 
     manifest, manually_excluded_species = exclude_manifest_species(
         manifest, args.excusion_species
     )
-    if args.target_name in set(manifest["species"]):
+    if args.target_name in set(manifest["species"].map(safe_name)):
         raise ValueError("Target name must differ from every comparison species name")
     output_dir = Path(args.output_dir).resolve()
     pair_root = output_dir / "pairwise"
@@ -1052,14 +724,16 @@ def main(args_list=None):
     for row in manifest.itertuples(index=False):
         pair_dir = pair_root / safe_name(row.species)
         pair_dirs[row.species] = pair_dir
-        result = pair_dir / "output.csq.tsv"
-        if not (args.reuse and result.is_file()):
-            result = run_pairwise(row, args, pair_dir)
-        score, mapping = load_pair_result(result, row.species)
+        if args.pairwise_input:
+            result = args.pairwise_input/safe_name(row.species)/"output.csq.tsv"
+        else:
+            result = backend.run_pairwise(row, args, pair_dir)
+        score, mapping = load_pair_result(result, row.species, args.algorithm_version)
         scores.append(score)
         mappings[row.species] = mapping
 
     summary = pd.concat(scores, axis=1).T
+    del scores
     summary.index.name = "Species"
     summary.columns.name = "Target_gene"
     summary, excluded_species, similarity_check = filter_suspected_same_species(
@@ -1079,7 +753,7 @@ def main(args_list=None):
         manifest = manifest.loc[
             ~manifest["species"].isin(excluded_species)
         ].reset_index(drop=True)
-    if summary.empty:
+    if not len(summary.index):
         raise ValueError(
             "All comparison species were excluded as suspected same-species matches; "
             "inspect species_similarity_check.tsv or adjust the duplicate-species thresholds"
@@ -1095,7 +769,9 @@ def main(args_list=None):
     if len(genes) < conserved_count:
         print(f"[warning] Only {len(genes)} genes satisfy the conserved-gene criteria", file=sys.stderr)
 
-    trees = build_trees(genes, manifest, mappings, pair_dirs, args.target_name, output_dir / "NJ_trees")
+    trees = [] if args.pairwise_input else backend.build_trees(
+        genes, manifest, mappings, pair_dirs, args.target_name, output_dir / "NJ_trees", args)
+    (output_dir / "species_consensus.nwk").unlink(missing_ok=True)
     consensus_tree = None
     if trees:
         consensus_tree = write_consensus_tree(
@@ -1108,19 +784,9 @@ def main(args_list=None):
     consensus = consensus_tree_target_distances(
         consensus_tree, args.target_name, manifest["species"].tolist()
     )
-    if consensus.dropna().empty:
-        print(
-            "[warning] Consensus-tree distances are unavailable; using mean "
-            "gene-tree distances for relatedness grouping",
-            file=sys.stderr,
-        )
-        consensus = mean_gene_tree_distances.rename("Mean_NJ_distance")
-    nwk_file = output_dir / "species_consensus.nwk"
-    if not nwk_file.is_file():
-        raise FileNotFoundError(
-            "Consensus NJ tree is required for topology-based Near/Far "
-            f"grouping, but it was not generated: {nwk_file}"
-        )
+    nwk_file = output_dir / "species_consensus.nwk" if consensus_tree is not None else None
+    if nwk_file is None:
+        print("[info] No consensus tree. Phylogenetic labels are NA.", file=sys.stderr)
     thresholds, threshold_table, near_species, far_species = calculate_assessment_thresholds(
         summary,
         consensus,
@@ -1141,7 +807,25 @@ def main(args_list=None):
     threshold_table.to_csv(
         output_dir / "assessment_thresholds.tsv", sep="\t", index=False, na_rep="NA"
     )
-    transcript_gene_map = load_transcript_gene_map(args.target_gtf)
+    pd.DataFrame({"Species": summary.index, "Weight": species_weights(summary.index, args.species_tree),
+                  "Source": "tree" if args.species_tree else "genus"}).to_csv(
+                      output_dir/"species_weights.tsv", sep="\t", index=False)
+    if not args.pairwise_input and args.algorithm_version != "legacy":
+        library = backend.ensure_target_library(args, output_dir)
+        transcript_gene_map, declared = {}, {}
+        for row in models(library):
+            if row["GeneID"]:
+                declared[row["GeneID"]] = None
+                if row["Transcript"]:
+                    transcript_gene_map.setdefault(row["Transcript"], []).append(row["GeneID"])
+        all_gene_ids = list(declared)
+    else:
+        from csq_inputs import annotation
+        all_gene_ids, transcript_gene_map, segments, bad = annotation(args.target_gtf)
+        del segments, bad
+        unknown = set(summary.columns).difference(transcript_gene_map)
+        if args.pairwise_input and unknown:
+            raise ValueError(f"Pairwise input has {len(unknown)} transcripts absent from target annotation")
     assessments = classify_genes(
         summary,
         consensus,
@@ -1158,13 +842,13 @@ def main(args_list=None):
             file=sys.stderr,
         )
     assessments.to_csv(output_dir / "gene_assessment.tsv", sep="\t", index=False, na_rep="NA")
-    all_gene_ids = load_target_gene_ids(args.target_gtf)
-    if not all_gene_ids:
-        raise ValueError(
-            "No gene loci could be read from the target GFF3/GTF file: "
-            f"{args.target_gtf}"
-        )
-    locus_assessment = summarize_gene_loci(assessments, all_gene_ids)
+    locus_assessment = summarize_gene_loci(assessments, all_gene_ids or None)
+    if not args.pairwise_input and args.algorithm_version != "legacy":
+        audit_models(models(library), assessments, locus_assessment, output_dir, args.algorithm_version)
+    else:
+        for name in ("coverage.tsv", "transcript_status.tsv"):
+            (output_dir/name).unlink(missing_ok=True)
+        locus_assessment["Algorithm_version"] = args.algorithm_version
 
     locus_assessment.to_csv(
         output_dir / "gene_locus_classify.tsv",
@@ -1172,6 +856,12 @@ def main(args_list=None):
         index=False,
         na_rep="",
     )
+    sites = output_dir/"intron_evidence.tsv"
+    if args.algorithm_version == "2.0" and not args.pairwise_input:
+        from csq_sites import summarize_sites
+        summarize_sites(((s, pair_dirs[s]/"output.sites.tsv") for s in manifest.species), sites)
+    else:
+        sites.unlink(missing_ok=True)
     plot_locus_outputs(
         locus_assessment,
         assessments,
@@ -1181,6 +871,11 @@ def main(args_list=None):
     print(f"Done. Results: {output_dir}")
 
     return 0
+
+
+def main(args_list=None):
+    import CSQ2batchv2
+    return CSQ2batchv2.main(args_list)
 
 
 if __name__ == "__main__":

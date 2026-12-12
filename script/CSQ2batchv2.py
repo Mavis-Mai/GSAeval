@@ -1,143 +1,28 @@
 #!/usr/bin/env python3
-"""CSQ2sp batch v2: shared junction libraries and two-column manifests.
-
-This version reuses the reporting/classification pipeline from CSQ2spbatch,
-but replaces library construction and pairwise execution so the target library
-is built once per batch and reference libraries are built or loaded once.
-"""
-
-import argparse
-import os
+"""Library construction and pairwise backend for csq2batch."""
+import fcntl
+import json
 import sys
+from contextlib import contextmanager
 from pathlib import Path
-from urllib.parse import unquote
 
 import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-
 import CSQ2batch as legacy
-
-
-_DATA_CACHE = {}
-_PROTEIN_CACHE = {}
-_LIBRARY_PATH_CACHE = {}
-
-
-def _annotation_attributes(text):
-    """Parse attributes and provide case-insensitive key lookup."""
-    parsed = legacy.parse_gff_attributes(text)
-    return {
-        str(key).strip().lower(): unquote(str(value).strip().strip('"'))
-        for key, value in parsed.items()
-    }
-
-
-def _first_attribute(attributes, names):
-    for name in names:
-        value = attributes.get(name.lower(), "").strip()
-        if value:
-            return value
-    return ""
-
-
-def _split_annotation_ids(value):
-    return list(dict.fromkeys(
-        item.strip() for item in str(value or "").split(",") if item.strip()
-    ))
-
-
-def _transcript_and_gene_ids(feature_type, attributes):
-    """Extract IDs from GFF3/GTF transcript records and GTF child records."""
-    transcript_keys = ("transcript_id", "transcriptid", "transcript")
-    if feature_type in {"transcript", "mrna"}:
-        transcript_keys += ("id",)
-    transcript_id = _first_attribute(attributes, transcript_keys)
-    gene_id = _first_attribute(
-        attributes,
-        ("gene_id", "geneid", "gene", "locus_tag", "parent"),
-    )
-    # On exon/CDS rows, a GFF3 Parent normally points to a transcript rather
-    # than a gene. Only use Parent as gene ID for transcript/mRNA features.
-    if feature_type not in {"transcript", "mrna"}:
-        gene_id = _first_attribute(
-            attributes, ("gene_id", "geneid", "gene", "locus_tag")
-        )
-    return transcript_id, _split_annotation_ids(gene_id)
+from csq_inputs import (CACHE_VERSION, DEFAULT_VERSION, add_version, annotation, atomic_text,
+                        fingerprint, metadata_path, models, protein)
+from csq_homology import DIAMOND, add_homology, match, read_table, settings
+from csq_pairs import csq_calculation2db
+from loaddata import load_junction_data, records
 
 
 def load_transcript_gene_map(filename):
-    """Map transcripts to genes even when explicit gene features are absent."""
-    mapping = {}
-    with open(filename, encoding="utf-8") as handle:
-        for line_number, line in enumerate(handle, 1):
-            if not line.strip() or line.startswith("#"):
-                continue
-            fields = line.rstrip("\n\r").split("\t")
-            if len(fields) != 9:
-                print(
-                    f"[warning] Skip malformed GFF/GTF line {line_number}: {filename}",
-                    file=sys.stderr,
-                )
-                continue
-            feature_type = fields[2].strip().lower()
-            attributes = _annotation_attributes(fields[8])
-            transcript_id, gene_ids = _transcript_and_gene_ids(
-                feature_type, attributes
-            )
-            if not transcript_id or not gene_ids:
-                continue
-            previous = _split_annotation_ids(mapping.get(transcript_id, ""))
-            mapping[transcript_id] = ",".join(
-                dict.fromkeys(previous + gene_ids)
-            )
-    if not mapping:
-        print(
-            f"[warning] No transcript-to-gene relationships found in {filename}",
-            file=sys.stderr,
-        )
-    return mapping
+    return annotation(filename)[1]
 
 
 def load_target_gene_ids(filename):
-    """Collect explicit and transcript-derived gene IDs in annotation order."""
-    explicit_gene_ids = []
-    transcript_gene_ids = []
-    explicit_seen, transcript_seen = set(), set()
-    with open(filename, encoding="utf-8") as handle:
-        for line_number, line in enumerate(handle, 1):
-            if not line.strip() or line.startswith("#"):
-                continue
-            fields = line.rstrip("\n\r").split("\t")
-            if len(fields) != 9:
-                print(
-                    f"[warning] Skip malformed GFF/GTF line {line_number}: {filename}",
-                    file=sys.stderr,
-                )
-                continue
-            feature_type = fields[2].strip().lower()
-            attributes = _annotation_attributes(fields[8])
-            if feature_type == "gene":
-                value = _first_attribute(
-                    attributes,
-                    ("gene_id", "geneid", "gene", "locus_tag", "id"),
-                )
-                for gene_id in _split_annotation_ids(value):
-                    if gene_id not in explicit_seen:
-                        explicit_seen.add(gene_id)
-                        explicit_gene_ids.append(gene_id)
-                continue
-            _, gene_ids = _transcript_and_gene_ids(feature_type, attributes)
-            for gene_id in gene_ids:
-                if gene_id not in transcript_seen:
-                    transcript_seen.add(gene_id)
-                    transcript_gene_ids.append(gene_id)
-
-    # Keep declared gene features first, then append loci recovered from
-    # transcript/mRNA (or GTF child) rows that were not explicitly declared.
-    result = list(explicit_gene_ids)
-    result.extend(gene_id for gene_id in transcript_gene_ids if gene_id not in explicit_seen)
-    return result
+    return annotation(filename)[0]
 
 
 def _resolve_input(value, base_dir):
@@ -154,7 +39,7 @@ def read_manifest(filename, dir_path="."):
     base_hint = Path(dir_path).resolve()
     candidate = base_hint / filename
     manifest_path = candidate if candidate.is_file() else Path(filename).resolve()
-    table = pd.read_csv(manifest_path, sep="\t", dtype=str).fillna("")
+    table = pd.read_csv(manifest_path, sep="\t", dtype=str, keep_default_na=False)
     if "species" not in table.columns:
         raise ValueError("Manifest must contain a species column")
     if table.empty:
@@ -186,227 +71,193 @@ def read_manifest(filename, dir_path="."):
             raise FileNotFoundError(
                 f"{row.species}: genepairs file not found: {row.genepairs}"
             )
+    slugs = table.species.map(legacy.safe_name)
+    if slugs.duplicated().any() or "target" in set(slugs):
+        raise ValueError("Species names collide after filename normalization or use reserved 'target'")
     return table
 
 
-def _valid_file(path):
-    path = Path(path)
-    return path.is_file() and path.stat().st_size > 0
+@contextmanager
+def locked(path):
+    with Path(str(path)+".lock").open("a") as stream:
+        fcntl.flock(stream, fcntl.LOCK_EX)
+        yield
+
+
+def digest(path, args):
+    """Memoize only within an invocation, invalidating on file replacement or modification."""
+    path = Path(path).resolve()
+    stat = path.stat()
+    key = (str(path), stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+    cache = vars(args).setdefault("_digests", {})
+    if key not in cache:
+        cache[key] = fingerprint(path)
+    return cache[key]
+
+
+def is_current(meta, inputs, outputs):
+    if not meta.is_file() or not all(p.is_file() for p in outputs):
+        return False
+    try:
+        saved = json.loads(meta.read_text())
+    except (ValueError, OSError):
+        return False
+    return (isinstance(saved, dict) and saved.get("inputs") == inputs
+            and saved.get("outputs") == [fingerprint(p) for p in outputs])
+
+
+def publish(meta, inputs, outputs):
+    with atomic_text(meta) as handle:
+        json.dump({"inputs": inputs, "outputs": [fingerprint(p) for p in outputs]},
+                  handle, sort_keys=True)
 
 
 def _build_library(fasta, gtf, output_stem, args):
     from csq_oneStep import build_junciton_lib
-
-    # build_junciton_lib -> parse_gtf -> print_debug expects this attribute.
-    # Older batch parsers did not define it, so keep the direct-call path safe.
-    if not hasattr(args, "debug"):
-        args.debug = False
     output_stem = Path(output_stem).resolve()
     output_stem.parent.mkdir(parents=True, exist_ok=True)
-    output_file = Path(str(output_stem) + "_lib.tsv")
-    meta_file = output_file.with_name(output_file.name + ".meta")
-
-    def _input_meta():
-        def finfo(p):
-            st = Path(p).stat()
-            return f"{st.st_size}:{int(st.st_mtime)}"
-        return (f"type={getattr(args, 'type', 'CDS')}\n"
-                f"fasta={finfo(fasta)}\n"
-                f"gtf={finfo(gtf)}\n")
-
-    if _valid_file(output_file) and not getattr(args, "rebuild_libs", False):
-        if not meta_file.is_file():
-            print(f"[library] Reuse {output_file} (no build metadata found; "
-                  f"pass --rebuild-libs to force a rebuild)")
-            return output_file
-        if meta_file.read_text() == _input_meta():
-            print(f"[library] Reuse {output_file}")
-            return output_file
-        print(f"[library] {output_file.name} was built with different inputs or "
-              f"type; rebuilding")
-    print(f"[library] Build {output_file}")
-    result = build_junciton_lib(
-        fasta, gtf, args.type, str(output_stem), args
-    )
-    result = Path(result).resolve()
-    if not _valid_file(result):
-        raise RuntimeError(f"Library build did not produce a valid file: {result}")
-    meta_file.write_text(_input_meta())
-    return result
-
-
-def _batch_root_from_pair_dir(pair_dir):
-    return Path(pair_dir).resolve().parent.parent
+    library = Path(str(output_stem)+"_lib.tsv")
+    meta = Path(str(library)+".meta")
+    version = getattr(args, "algorithm_version", DEFAULT_VERSION)
+    outputs = [library] if version == "legacy" else [library, metadata_path(library)]
+    inputs = [CACHE_VERSION, version, getattr(args, "type", "CDS"), digest(fasta, args), digest(gtf, args)]
+    key = (library, *inputs)
+    built = vars(args).setdefault("_built", {})
+    if (key in built and all(p.is_file() for p in outputs)
+            and built[key] == [digest(p, args) for p in outputs]):
+        return library
+    with locked(meta):
+        if getattr(args, "rebuild_libs", False) or not is_current(meta, inputs, outputs):
+            meta.unlink(missing_ok=True)
+            args.debug = getattr(args, "debug", False)
+            build_junciton_lib(str(fasta), str(gtf), inputs[2], str(output_stem), args)
+            publish(meta, inputs, outputs)
+        built[key] = [digest(p, args) for p in outputs]
+    return library
 
 
 def ensure_target_library(args, batch_root):
-    key = ("target", str(Path(batch_root).resolve()))
-    if key in _LIBRARY_PATH_CACHE:
-        return _LIBRARY_PATH_CACHE[key]
-    result = _build_library(
-        args.target_fasta,
-        args.target_gtf,
-        batch_root / "libraries" / "target",
-        args,
-    )
-    _LIBRARY_PATH_CACHE[key] = result
-    return result
+    return _build_library(args.target_fasta, args.target_gtf, batch_root/"libraries"/"target", args)
 
 
 def ensure_reference_library(row, args, batch_root):
     if row.lib:
         return Path(row.lib).resolve()
-    key = ("reference", str(Path(batch_root).resolve()), str(row.species))
-    if key in _LIBRARY_PATH_CACHE:
-        return _LIBRARY_PATH_CACHE[key]
-    result = _build_library(
-        row.fasta,
-        row.gtf,
-        batch_root / "libraries" / legacy.safe_name(row.species),
-        args,
-    )
-    _LIBRARY_PATH_CACHE[key] = result
-    return result
+    stem = batch_root/"libraries"/legacy.safe_name(row.species)
+    return _build_library(row.fasta, row.gtf, stem, args)
 
 
-def _load_data(path):
-    from loaddata import load_junction_data
-
-    key = str(Path(path).resolve())
-    if key not in _DATA_CACHE:
-        _DATA_CACHE[key] = load_junction_data(key)
-    return _DATA_CACHE[key]
-
-
-def _protein_file(lib_path, output_stem):
-    from csq_oneStep import getProt
-
-    key = str(Path(lib_path).resolve())
-    output = Path(str(output_stem) + ".fa").resolve()
-    if key not in _PROTEIN_CACHE or not _valid_file(output):
-        output.parent.mkdir(parents=True, exist_ok=True)
-        generated = getProt(_load_data(lib_path), str(output.with_suffix("")), False)
-        output = Path(generated).resolve()
-        _PROTEIN_CACHE[key] = output
-    return _PROTEIN_CACHE.get(key, output)
+def library_signature(path, args):
+    return [digest(path, args), digest(metadata_path(path), args) if metadata_path(path).exists() else None]
 
 
 def run_pairwise(row, args, pair_dir):
-    """Calculate one comparison without rebuilding either junction library."""
-    from csq2sp_oneStep import csq_calculation2db, read_table, single_diamond_blast
-
     pair_dir = Path(pair_dir).resolve()
     pair_dir.mkdir(parents=True, exist_ok=True)
-    batch_root = _batch_root_from_pair_dir(pair_dir)
-    target_lib = ensure_target_library(args, batch_root)
-    reference_lib = ensure_reference_library(row, args, batch_root)
-    target_data = _load_data(target_lib)
-    reference_data = _load_data(reference_lib)
-
-    print(f"[CSQ v2] {args.target_name} vs {row.species}", flush=True)
-    with legacy.working_directory(pair_dir):
+    root = pair_dir.parent.parent
+    args.algorithm_version = getattr(args, "algorithm_version", DEFAULT_VERSION)
+    version = args.algorithm_version
+    target = ensure_target_library(args, root)
+    reference = ensure_reference_library(row, args, root)
+    query_key = library_signature(target, args)
+    mode, k = settings(args, "forward")
+    prefix = pair_dir/"output"
+    outputs = [pair_dir/"output.csq.tsv", pair_dir/"output.unscored.tsv"]
+    evidence = pair_dir/"output.homology.tsv"
+    if not row.genepairs:
+        outputs.append(evidence)
+    if version == "2.0":
+        outputs.append(pair_dir/"output.sites.tsv")
+    inputs = {"cache": CACHE_VERSION, "version": version, "target": query_key,
+              "target_inputs": [digest(args.target_fasta, args), digest(args.target_gtf, args)],
+              "reference_inputs": [] if row.lib else [digest(row.fasta, args), digest(row.gtf, args)],
+              "reference": library_signature(reference, args), "species": row.species,
+              "mode": args.type, "weight": args.weight_type,
+              "pairing": ["manual", digest(row.genepairs, args)] if row.genepairs else
+                         [mode, k, "1e-5", digest(DIAMOND, args), int(args.threads)]}
+    meta = pair_dir/"output.csq.meta"
+    with locked(meta):
+        if getattr(args, "reuse", False) and is_current(meta, inputs, outputs):
+            return outputs[0]
+        meta.unlink(missing_ok=True)
+        if getattr(args, "_query_key", None) != (query_key, version):
+            args._query = load_junction_data(target, version == "legacy")
+            args._query_key = (query_key, version)
+        other = load_junction_data(reference, version == "legacy")
+        print(f"[CSQ] {args.target_name} vs {row.species}", flush=True)
         if row.genepairs:
-            gene_pairs = read_table(row.genepairs)
+            pairs = read_table(row.genepairs)
+            evidence.unlink(missing_ok=True)
         else:
-            target_protein = _protein_file(
-                target_lib, batch_root / "libraries" / "target_protein"
-            )
-            reference_protein = _protein_file(
-                reference_lib,
-                batch_root / "libraries" / f"{legacy.safe_name(row.species)}_protein",
-            )
-            gene_pairs = single_diamond_blast(
-                str(target_protein), str(reference_protein), args.threads
-            )
-        output = csq_calculation2db(
-            target_data, reference_data, gene_pairs, "output", args.weight_type
-        )
-    output = pair_dir / output
-    if not _valid_file(output):
-        raise RuntimeError(f"CSQ calculation did not produce a valid file: {output}")
-    return output
+            pairs = match(args._query, other, args, prefix, "forward")
+        csq_calculation2db(args._query, other, pairs, prefix, args.weight_type, version)
+        publish(meta, inputs, outputs)
+    return outputs[0]
 
 
-def build_trees(genes, manifest, mappings, pair_dirs, target_name, tree_dir):
-    """Build trees directly from shared libraries instead of per-pair copies."""
+def _proteins(path, wanted, version):
+    result = {}
+    for _, name, record in records(path, legacy=version == "legacy"):
+        if name in wanted:
+            result[name] = (legacy.protein("".join(record["seq"])) if version == "legacy"
+                            else protein(record))
+    if version != "legacy":
+        for row in models(path):
+            if row["Mode"] == "exon" and row["Transcript"] in wanted:
+                result[row["Transcript"]] = row["Protein"]
+    return result
+
+
+def build_trees(genes, manifest, mappings, pair_dirs, target_name, tree_dir, args):
     if not genes:
         return []
-    try:
-        from Bio import Phylo
-    except ImportError as exc:
-        raise RuntimeError("Biopython is required for writing NJ trees") from exc
-    # args and batch root are registered immediately before legacy.main runs.
-    args = _ACTIVE_ARGS["args"]
-    batch_root = Path(args.output_dir).resolve()
-    target_sequences = legacy.load_lib_sequences(
-        ensure_target_library(args, batch_root)
-    )
-    reference_sequences = {
-        row.species: legacy.load_lib_sequences(
-            ensure_reference_library(row, args, batch_root)
-        )
-        for row in manifest.itertuples(index=False)
-    }
-    tree_dir = Path(tree_dir)
+    from Bio import Phylo
+    root = Path(args.output_dir).resolve()
+    version = args.algorithm_version
+    target = _proteins(ensure_target_library(args, root), set(genes), version)
+    refs = {}
+    for row in manifest.itertuples(index=False):
+        wanted = {mappings[row.species].get(g) for g in genes}
+        refs[row.species] = _proteins(ensure_reference_library(row, args, root), wanted, version)
     tree_dir.mkdir(parents=True, exist_ok=True)
     trees = []
     for gene in genes:
-        names = [target_name]
-        sequences = [legacy.protein(target_sequences.get(gene, ""))]
-        for species in manifest["species"]:
-            homolog = mappings[species].get(gene)
-            names.append(species)
-            sequences.append(
-                legacy.protein(reference_sequences[species].get(homolog, ""))
-            )
-        if any(not sequence for sequence in sequences):
-            print(f"[warning] Skip tree for {gene}: sequence missing", file=sys.stderr)
-            continue
-        tree = legacy.make_nj_tree(names, sequences)
-        Phylo.write(tree, tree_dir / f"{legacy.safe_name(gene)}.nwk", "newick")
-        trees.append((gene, tree))
+        sequences = [target.get(gene)]
+        for s in manifest.species:
+            sequences.append(refs[s].get(mappings[s].get(gene)))
+        if all(sequences):
+            tree = legacy.make_nj_tree([target_name, *manifest.species], sequences)
+            Phylo.write(tree, tree_dir/f"{legacy.safe_name(gene)}.nwk", "newick")
+            trees.append((gene, tree))
     return trees
 
 
-_ACTIVE_ARGS = {}
-_legacy_parser = legacy.parser
-
-
 def parser():
-    result = _legacy_parser()
+    result = legacy.parser()
     for action in result._actions:
         if action.dest == "manifest":
-            action.help = (
-                "TSV with species+lib, or species+fasta+gtf; optional genepairs"
-            )
-    if not any(action.dest == "debug" for action in result._actions):
-        result.add_argument(
-            "--debug", action="store_true",
-            help="Enable detailed library-building diagnostics.",
-        )
-    result.add_argument(
-        "--rebuild-libs", action="store_true",
-        help="Rebuild generated target/reference libraries instead of reusing cache.",
-    )
-    original_parse_args = result.parse_args
-
-    def parse_args(args=None, namespace=None):
-        parsed = original_parse_args(args, namespace)
-        _ACTIVE_ARGS["args"] = parsed
-        return parsed
-
-    result.parse_args = parse_args
+            action.help = "TSV with species+lib or species+fasta+gtf, optional genepairs"
+    result.add_argument("--debug", action="store_true")
+    result.add_argument("--rebuild-libs", action="store_true")
+    result.add_argument("--species-tree", help="Independent Newick species tree for rule D")
+    result.add_argument("--pairwise-input", type=Path,
+                        help="Read existing <species>/output.csq.tsv files for grading only")
+    add_version(result)
+    add_homology(result)
     return result
 
 
 def main(args_list=None):
-    legacy.read_manifest = read_manifest
-    legacy.run_pairwise = run_pairwise
-    legacy.build_trees = build_trees
-    legacy.load_transcript_gene_map = load_transcript_gene_map
-    legacy.load_target_gene_ids = load_target_gene_ids
-    legacy.parser = parser
-    return legacy.main(args_list)
+    args = parser().parse_args(args_list)
+    root = Path(args.output_dir).resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    if args.pairwise_input and (args.reuse or args.rebuild_libs):
+        raise ValueError("--pairwise-input is read-only grading, incompatible with cache options")
+    with locked(root/"batch"):
+        from types import SimpleNamespace
+        backend = SimpleNamespace(read_manifest=read_manifest, run_pairwise=run_pairwise,
+                                  build_trees=build_trees, ensure_target_library=ensure_target_library)
+        return legacy.run_batch(args, backend)
 
 
 if __name__ == "__main__":
