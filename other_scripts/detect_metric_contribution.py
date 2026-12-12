@@ -23,6 +23,8 @@ def read_table(path, keys):
     """Headered TSV or exactly the user-confirmed 12-column headerless layout."""
     table = pd.read_csv(path, sep='\t', dtype=str, keep_default_na=False, encoding='utf-8-sig')
     table.columns = table.columns.str.strip()
+    table = table.rename(columns={'Coding-exon_number_score': 'CDS_number_score',
+                                  'Coding-exon_length_score': 'CDS_length_score'})
     if not set(METRICS).issubset(table.columns) and len(table.columns) == 12:
         table = pd.read_csv(path, sep='\t', header=None, names=STANDARD_COLUMNS,
                             dtype=str, keep_default_na=False, encoding='utf-8-sig')
