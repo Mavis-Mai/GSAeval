@@ -14,10 +14,6 @@
 <font style="color:rgb(0, 0, 0);"></font>
 **** 
 
-<a href="images/Fig.7v8.jpg">
-  <img src="images/Fig.7v8.jpg" alt="pic" width="700">
-</a>
-
 
 ## <font style="color:rgb(0, 0, 0);"> Installation </font>
 ### github
