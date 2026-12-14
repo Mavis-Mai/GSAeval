@@ -4,6 +4,7 @@ from collections import defaultdict
 import matplotlib.pyplot as plt
 import argparse
 import sys
+from pathlib import Path
 
 def extract_gene_prefix(gene_name):
     """安全提取基因名称前缀"""
@@ -70,7 +71,7 @@ def calculate_gene_stats(df, target_col, use_prefix=True, top_n=18):
     gene_intron_stats = defaultdict(list)
     genelist = set(list(df["GeneA"])+list(df['GeneB']))
     #print(genelist)
-    for key in genelist:
+    for key in sorted(genelist):
         tmp_df = df.loc[(df['GeneA'] == key) | (df['GeneB'] == key)]
         prefix = extract_gene_prefix(key)
         gene_prefix[key] = prefix
@@ -96,7 +97,7 @@ def calculate_gene_stats(df, target_col, use_prefix=True, top_n=18):
                 'Intron_Mean': round(i.mean(), 4) if len(values) > 0 else 0,
             })
     #print(stats_data)
-    stats_df = pd.DataFrame(stats_data).sort_values('CSQ_Mean', ascending=False)
+    stats_df = pd.DataFrame(stats_data).sort_values(['CSQ_Mean','Gene'], ascending=[False,True])
     
     # 初始化Top_Flag列
     stats_df['Top_Flag'] = 'NA'
@@ -155,7 +156,9 @@ def summarize_overall_data(df, output):
     #print(f"\n汇总以下列: {', '.join(summary_cols)}")
     
     summary_info = {
-        'BUSCO_id': output,
+        'BUSCO_id': Path(output).name,
+        'Pair_count': len(df),
+        'Mean_CDS_count': float(df[['cdsA_number', 'cdsB_number']].to_numpy().mean()),
         'Total_Genes': len(set(df['GeneA'].dropna().tolist() + df['GeneB'].dropna().tolist())) if 'GeneA' in df.columns else 0
     }
     
@@ -179,7 +182,7 @@ def summarize_overall_data(df, output):
 def process_gene_data(input_data,  output, target_col="CSQ", use_prefix=True, top_n=18, 
                      visualize=False, do_summary=False):
     """主处理流程"""
-    df = pd.read_csv(input_data, sep="\t", header=0)
+    df = pd.read_csv(input_data, sep="\t", header=0, dtype={"GeneA": str, "GeneB": str}, keep_default_na=False)
 
     if df.empty:
         return pd.DataFrame(), None, None, None

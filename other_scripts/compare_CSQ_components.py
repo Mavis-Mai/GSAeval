@@ -15,6 +15,8 @@ STANDARD_COLUMNS = ['BUSCO', 'GeneA', 'GeneB', 'cdsA_number', 'cdsB_number'] + M
 def read_scores(path, keys):
     table = pd.read_csv(path, sep='\t', dtype=str, keep_default_na=False)
     table.columns = table.columns.str.strip()
+    table = table.rename(columns={'Coding-exon_number_score': 'CDS_number_score',
+                                  'Coding-exon_length_score': 'CDS_length_score'})
     required = list(dict.fromkeys(keys+METRICS))
     # Recognize the user-confirmed 12-column headerless CSQ layout only.
     if not set(METRICS).issubset(table.columns) and len(table.columns) == 12:

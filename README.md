@@ -1,3 +1,5 @@
+[CSQ algorithm versions, batch grading and validation](CSQ.md)
+
 ## <font style="color:rgb(0, 0, 0);"> Instructions </font>
 **<font style="color:rgb(0, 0, 0);">GSAeval comprises three core analysis modes:</font>**
 

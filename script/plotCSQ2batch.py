@@ -3,11 +3,15 @@
 
 import argparse
 import math
+import sys
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from csq_assessment import locus_labels
 
 CLASS_COLORS = {"Good": "#F28E2B", "Check": "#2E8B57"}
 
@@ -34,9 +38,9 @@ def read_inputs(input_dir):
         if not filename.is_file():
             raise FileNotFoundError(f"Required file not found: {filename}")
 
-    summary = pd.read_csv(summary_file, sep="\t", index_col=0)
+    summary = pd.read_csv(summary_file, sep="\t", index_col=0, dtype=str, keep_default_na=False)
     summary = summary.apply(pd.to_numeric, errors="coerce")
-    assessments = pd.read_csv(assessment_file, sep="\t")
+    assessments = pd.read_csv(assessment_file, sep="\t", dtype=str, keep_default_na=False)
     label_column = find_column(assessments, ("Gene_label", "gene label", "Assessment"))
     phylogenetic_column = find_column(
         assessments,
@@ -314,15 +318,11 @@ def plot_label_summary(assessments, output_prefix):
         observed.discard("")
         return next((label for label in priority if label in observed), "NA")
 
-    loci = loci.groupby("GeneID", sort=False, as_index=False).agg(
-        Assessment=("Assessment", lambda values: conservative_label(
-            values, ("Check", "Good", "NA")
-        )),
-        Phylogenetic_assessment=("Phylogenetic_assessment", lambda values: conservative_label(
-            values, ("Phylogenetic discordance", "discordance",
-                     "Phylogenetically consistent", "consistent", "NA")
-        )),
-    )
+    labels = locus_labels(loci, "Assessment")
+    phylo = loci.groupby("GeneID", sort=False).Phylogenetic_assessment.agg(
+        lambda values: conservative_label(values, ("Phylogenetic discordance", "discordance",
+                                                  "Phylogenetically consistent", "consistent", "NA")))
+    loci = pd.DataFrame({"Assessment": labels, "Phylogenetic_assessment": phylo})
     gene_counts = (
         loci["Assessment"].fillna("NA").astype(str).str.strip()
         .replace("", "NA").value_counts()
@@ -352,6 +352,10 @@ def plot_label_summary(assessments, output_prefix):
     )
     for axis, counts, colors, title in panels:
         labels = [f"{label}\n(n={count})" for label, count in counts.items()]
+        if counts.empty:
+            axis.set_title(title)
+            axis.text(.5, .5, "No scored loci", ha="center")
+            continue
         axis.pie(
             counts.values,
             labels=labels,
@@ -403,6 +407,10 @@ def main(args_list=None):
     if not 0 <= args.near_alpha <= 1 or not 0 <= args.far_alpha <= 1:
         raise ValueError("alpha values must be between 0 and 1")
     summary, assessments, distances, guides = read_inputs(args.input_dir)
+    if not assessments.Assessment.isin(["Good", "Check"]).any():
+        plot_label_summary(assessments, args.output_prefix)
+        print("No Good or Check transcripts for a scatter plot.")
+        return 0
     selected = sample_genes(summary, assessments, args.number_per_class, args.seed)
     output = plot(summary, selected, distances, guides, args.output_prefix, args.seed,
                   args.near_alpha, args.far_alpha)

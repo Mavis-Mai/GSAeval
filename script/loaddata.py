@@ -1,68 +1,64 @@
+"""Readers for five-column CSQ and six-column BUSCO libraries."""
 import sys
 from collections import defaultdict
+from pathlib import Path
 
-def load_junction_data(file_path):
-    """
-    简易版内含子数据加载函数
-    输入: 文件路径
-    输出: {gene_id: {'cds_count': int, 'cds': [cdsdict,...],"seq":[seq,...]}}
-    """
-    gene_data = {}
-    with open(file_path) as f:
-        for lineno, line in enumerate(f, 1):
-            parts = line.strip().split('\t')
-            if len(parts) != 5:
-                if parts and parts[0]:
-                    print(f"[loaddata] {file_path}:{lineno}: expected 5 tab-separated "
-                          f"fields, skipped: {line[:60]!r}", file=sys.stderr)
+sys.path.insert(0, str(Path(__file__).parent))
+from csq_inputs import models, open_text
+
+
+def records(path, busco=False, legacy=False):
+    with open_text(path) as handle:
+        for number, line in enumerate(handle, 1):
+            if not line.strip():
                 continue
-            gene_id, cds_count, cds_length, cds_str, cds_seq = parts
-            junctions = []
+            try:
+                fields = line.rstrip("\r\n").split("\t")
+                family = fields.pop(0) if busco else None
+                name, count, length, details, dna = fields
+                blocks = []
+                seq = dna.split("|")
+                for block in details.split("|"):
+                    phase, size, left, right = block.strip("()").split(",")
+                    if phase not in (".", "0", "1", "2"):
+                        raise ValueError("invalid phase")
+                    blocks.append([int(phase) if phase != "." else 0, int(size), left, right])
+                sizes = [len(fragment) for fragment in seq]
+                if not name or not legacy and (
+                        len(blocks) != int(count) or sizes != [b[1] for b in blocks]
+                        or sum(sizes) != int(length) or min(sizes) < 1):
+                    raise ValueError("inconsistent segment count or length")
+                yield family, name, {"cds_count": int(count), "cds_len": int(length),
+                                     "cds": blocks, "seq": seq}
+            except ValueError as exc:
+                raise ValueError(f"{path}:{number}: {exc}") from exc
 
-            for cds in cds_str.split('|'):
-                phase, length ,donor, acceptor = cds.strip('()').split(',')
-                junctions.append([int(phase) if phase != '.' else 0,int(length), donor, acceptor])
 
-            if gene_id in gene_data:
-                print(f"[loaddata] {file_path}:{lineno}: duplicate gene id "
-                      f"{gene_id}, previous record overwritten", file=sys.stderr)
-            gene_data[gene_id] = {
-                'cds_count': int(cds_count),
-                'cds_len':int(cds_length),
-                'cds': junctions,
-                'seq': cds_seq.strip().split('|')
-            }
-    return gene_data
-
-# 读取内含子的数据库
-def load_busco_junction_data(file_path):
-    """
-    简易版内含子数据加载函数
-    输入: 文件路径
-    输出: {busco, gene_id,  {'cds_count': int, 'cds': [cdsdict,...]}}
-    """
-    gene_data =defaultdict(dict)
-    with open(file_path) as f:
-        for lineno, line in enumerate(f, 1):
-            parts = line.strip().split('\t')
-            if len(parts) != 6:
-                if parts and parts[0]:
-                    print(f"[loaddata] {file_path}:{lineno}: expected 6 tab-separated "
-                          f"fields, skipped: {line[:60]!r}", file=sys.stderr)
+def load_junction_data(file_path, legacy=False):
+    data = {}
+    for _, name, record in records(file_path, legacy=legacy):
+        if name in data:
+            raise ValueError(f"{file_path}: duplicate transcript ID {name}")
+        data[name] = record
+    if not legacy:
+        for row in models(file_path):
+            name = row["Transcript"]
+            if name not in data:
                 continue
-            busco_id, gene_id, cds_count, cds_length, cds_str,cds_seq = parts
-            junctions = []
+            record = data[name]
+            if row["GeneID"]:
+                record.setdefault("genes", []).append(row["GeneID"])
+            record["location"] = (row["Chrom"], row["Strand"], row["Coordinates"])
+            if row["Mode"] == "exon":
+                record["protein"] = row["Protein"]
+                record["coding_phase"] = int(row["First_phase"])
+    return data
 
-            for cds in cds_str.split('|'):
-                phase, length ,donor, acceptor = cds.strip('()').split(',')
-                junctions.append([int(phase) if phase != '.' else 0,int(length),  donor, acceptor])
-            if gene_id in gene_data[busco_id]:
-                print(f"[loaddata] {file_path}:{lineno}: duplicate gene id "
-                      f"{gene_id} under {busco_id}, previous record overwritten", file=sys.stderr)
-            gene_data[busco_id][gene_id] = {
-                'cds_count': int(cds_count),
-                'cds_len':int(cds_length),
-                'cds': junctions ,
-                'seq': cds_seq.strip().split('|')
-                }
-    return gene_data
+
+def load_busco_junction_data(file_path, legacy=False):
+    data = defaultdict(dict)
+    for family, name, record in records(file_path, busco=True, legacy=legacy):
+        if name in data[family]:
+            raise ValueError(f"{file_path}: duplicate transcript ID {name} in {family}")
+        data[family][name] = record
+    return data
